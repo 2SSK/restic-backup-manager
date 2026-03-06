@@ -1,0 +1,192 @@
+version: "3.8"
+
+services:
+  # ============================================
+  # Restic Backup Services
+  # ============================================
+  
+  backup:
+    image: mazzolino/restic
+    container_name: restic-backup
+    hostname: ${HOSTNAME:-restic-host}
+    restart: unless-stopped
+    environment:
+      # Backup schedule - run twice daily (every 12 hours)
+      BACKUP_CRON: "${BACKUP_CRON:-0 */12 * * *}"
+      
+      # Run backup on container startup
+      RUN_ON_STARTUP: "${RUN_ON_STARTUP:-true}"
+      
+      # Restic repository configuration
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:-/restic}
+      RESTIC_PASSWORD: ${RESTIC_PASSWORD}
+      RESTIC_COMPRESSION: ${RESTIC_COMPRESSION:-auto}
+      
+      # Source paths to backup
+      RESTIC_BACKUP_SOURCES: ${RESTIC_BACKUP_SOURCES:-/mnt/volumes}
+      
+      # Backup arguments
+      RESTIC_BACKUP_ARGS: >-
+        --tag docker-backup
+        --tag ${HOSTNAME:-restic-host}
+        ${BACKUP_VERBOSE:---verbose}
+      
+      # Retention policy (forget old snapshots after backup)
+      RESTIC_FORGET_ARGS: >-
+        --keep-last ${KEEP_LAST:-10}
+        --keep-daily ${KEEP_DAILY:-7}
+        --keep-weekly ${KEEP_WEEKLY:-5}
+        --keep-monthly ${KEEP_MONTHLY:-12}
+        --prune
+      
+      # Timezone
+      TZ: ${TZ:-UTC}
+      
+      # Healthchecks.io integration (optional)
+      HEALTHCHECK_URL: ${HEALTHCHECK_URL_BACKUP:-}
+    
+    volumes:
+      # Backup repository storage (where snapshots are stored)
+      - ${BACKUP_VOLUME:-./backups}:/restic:rw
+      
+      # Temporary restore location
+      - ${RESTORE_VOLUME:-./restore}:/tmp-for-restore:rw
+      
+      # Source data to backup (read-only for safety)
+      - ${SOURCE_VOLUME:-/var/lib/docker/volumes}:/mnt/volumes:ro
+      
+    networks:
+      - backup-network
+    
+    security_opt:
+      - no-new-privileges:true
+    
+    # Healthcheck - verify container is running
+    healthcheck:
+      test: ["CMD", "restic", "version"]
+      interval: 60m
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================
+  # Prune Service - Remove old backups
+  # ============================================
+  
+  prune:
+    image: mazzolino/restic
+    container_name: restic-prune
+    hostname: ${HOSTNAME:-restic-host}
+    restart: unless-stopped
+    environment:
+      # Prune schedule - run weekly (Sunday at 4am)
+      PRUNE_CRON: "${PRUNE_CRON:-0 0 4 * * 0}"
+      
+      # Don't run prune on startup (can be resource intensive)
+      RUN_ON_STARTUP: "${RUN_ON_STARTUP_PRUNE:-false}"
+      
+      # Repository configuration (must match backup)
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:-/restic}
+      RESTIC_PASSWORD: ${RESTIC_PASSWORD}
+      TZ: ${TZ:-UTC}
+      
+      # Prune arguments
+      # Only prune if needed (after forget)
+      PRUNE_ARGS: >-
+        --max-repack-size 10G
+        --prune
+      
+      HEALTHCHECK_URL: ${HEALTHCHECK_URL_PRUNE:-}
+    
+    volumes:
+      # Must have access to the same backup repository
+      - ${BACKUP_VOLUME:-./backups}:/restic:rw
+      
+    networks:
+      - backup-network
+    
+    security_opt:
+      - no-new-privileges:true
+    
+    healthcheck:
+      test: ["CMD", "restic", "version"]
+      interval: 60m
+      timeout: 10s
+      retries: 3
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================
+  # Check Service - Verify backup integrity
+  # ============================================
+  
+  check:
+    image: mazzolino/restic
+    container_name: restic-check
+    hostname: ${HOSTNAME:-restic-host}
+    restart: unless-stopped
+    environment:
+      # Check schedule - run monthly (1st of month at 5:15am)
+      CHECK_CRON: "${CHECK_CRON:-0 15 5 1 * *}"
+      
+      RUN_ON_STARTUP: "${RUN_ON_STARTUP_CHECK:-false}"
+      
+      # Repository configuration
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:-/restic}
+      RESTIC_PASSWORD: ${RESTIC_PASSWORD}
+      
+      # Check arguments - read 10% of data for verification
+      RESTIC_CHECK_ARGS: >-
+        --read-data-subset=10%
+      
+      HEALTHCHECK_URL: ${HEALTHCHECK_URL_CHECK:-}
+    
+    volumes:
+      - ${BACKUP_VOLUME:-./backups}:/restic:ro
+      
+    networks:
+      - backup-network
+    
+    security_opt:
+      - no-new-privileges:true
+    
+    healthcheck:
+      test: ["CMD", "restic", "version"]
+      interval: 60m
+      timeout: 10s
+      retries: 3
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# ============================================
+# Docker Networks
+# ============================================
+
+networks:
+  backup-network:
+    driver: bridge
+    name: restic-network
+
+# ============================================
+# Named Volumes (for persistent data)
+# ============================================
+
+volumes:
+  restic-backups:
+    name: restic-backups
+  restic-restore:
+    name: restic-restore
